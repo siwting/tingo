@@ -26,3 +26,8 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "s
 toml = "1.1.8"
 tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "fs"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# 录音、转写时向系统声明「正在干活」，不然窗口一到后台就被 App Nap 降成最低优先级，转写越落越远
+objc2 = { version = "0.6.5", default-features = false, features = ["std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSProcessInfo", "NSString", "NSObject"] }

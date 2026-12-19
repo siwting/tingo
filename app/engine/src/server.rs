@@ -154,7 +154,31 @@ fn not_found() -> ApiError {
 }
 
 impl AppState {
-    pub fn new(opt: Options) -> Shared { Self::with_inbox(opt,true) }
+    pub fn new(opt: Options) -> Shared {
+        let s = Self::with_inbox(opt, true);
+        #[cfg(target_os = "macos")]
+        s.keep_active_while_busy();
+        s
+    }
+
+    /// 在录音或者有任务（转写、写纪要、下载）的时候不让系统把 App 降速，见 [`crate::activity::StayActive`]。
+    /// 每 2 秒看一次，放在自己的线程里拿着和放掉。
+    #[cfg(target_os = "macos")]
+    fn keep_active_while_busy(self: &Arc<Self>) {
+        let state = Arc::downgrade(self);
+        std::thread::spawn(move || {
+            let mut held = None;
+            while let Some(s) = state.upgrade() {
+                let recording = s.recording.lock().unwrap().is_some();
+                let busy = recording || s.jobs.lock().unwrap().iter().any(Job::busy);
+                drop(s);
+                if busy != held.is_some() {
+                    held = busy.then(crate::activity::StayActive::start);
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
+    }
     pub fn reader(opt: Options) -> Shared { Self::with_inbox(opt,false) }
     fn with_inbox(opt: Options, enable_inbox:bool) -> Shared {
         let mut saved:Vec<Job>=crate::workbench::read(&opt.root.join("jobs.json")).ok().and_then(|v|serde_json::from_value(v).ok()).unwrap_or_default();
@@ -721,6 +745,7 @@ fn config_json(s: &AppState) -> Value {
         "base_url": c.llm.base_url,
         "model": c.llm.model,
         "api": c.llm.api,
+        "temperature": c.llm.temperature,
         "api_key_set": !key.is_empty(),
         "api_key_hint": hint,
         // 只读：名词库里启用词条的正式名称和真实称呼（改用 /api/glossary 编辑）
@@ -764,6 +789,8 @@ struct ConfigReq {
     asr_language: Option<String>,
     /// 接口协议 openai | anthropic，不传就不改
     api: Option<String>,
+    /// 采样温度：0～2 的数，空字符串 = 恢复默认，不传就不改
+    temperature: Option<Value>,
     /// 自动结束录音：没人说话多少分钟（0–240 的整数，0 = 不自动结束）、会议软件退出时是否结束；不传就不改
     auto_stop_silence_min: Option<Value>,
     auto_stop_app_quit: Option<bool>,
@@ -804,6 +831,18 @@ async fn put_config(State(s): State<Shared>, Json(r): Json<ConfigReq>) -> ApiRes
     }
     if let Some(k) = r.api_key {
         c.llm.api_key = k.trim().into();
+    }
+    if let Some(t) = &r.temperature {
+        c.llm.temperature = match t {
+            Value::Null => None,
+            Value::String(v) if v.trim().is_empty() => None,
+            Value::Number(n) => n.as_f64(),
+            Value::String(v) => Some(v.trim().parse().unwrap_or(f64::NAN)),
+            _ => Some(f64::NAN),
+        };
+        if c.llm.temperature.is_some_and(|t| !config::valid_temperature(t)) {
+            return Err(bad(tr("温度要填 0～2 之间的数，留空用默认的 0.2", "Temperature must be a number from 0 to 2; leave it empty for the default 0.2")));
+        }
     }
     if !r.hotwords.is_empty() {
         let _g = s.workbench_lock.lock().unwrap();
@@ -1629,6 +1668,7 @@ fn spawn_watcher(s: &Shared, id: String, dir: PathBuf, sources: Vec<String>) {
     std::thread::spawn(move || {
         let apps = autostop::running_meeting_apps();
         let mut lines_seen = 0;
+        let mut growth = autostop::Growth::default();
         loop {
             std::thread::sleep(Duration::from_secs(autostop::CHECK_S));
             let cfg = s.config();
@@ -1636,6 +1676,10 @@ fn spawn_watcher(s: &Shared, id: String, dir: PathBuf, sources: Vec<String>) {
             let loud = sources
                 .iter()
                 .any(|src| audio::track_level(&wav_path(&dir, src), window) >= autostop::VOICE_LEVEL);
+            let audio_s = sources
+                .iter()
+                .map(|src| audio::GrowingWav::new(wav_path(&dir, src)).seconds())
+                .fold(0.0, f64::max);
             let apps_quit =
                 cfg.auto_stop_app_quit && !apps.is_empty() && autostop::running_meeting_apps().is_disjoint(&apps);
             let stop = {
@@ -1643,13 +1687,29 @@ fn spawn_watcher(s: &Shared, id: String, dir: PathBuf, sources: Vec<String>) {
                 let Some(live) = rec.as_mut().filter(|l| l.job == id) else { return };
                 let lines = live.live.as_ref().map_or(0, |l| l.line_count());
                 let now = live.recorder.elapsed();
-                if loud || lines > lines_seen {
+                let grew = growth.observe(audio_s, now);
+                if (loud && grew) || lines > lines_seen {
                     live.last_voice = now;
                 }
                 lines_seen = lines;
                 let n = cfg.auto_stop_silence_min;
                 live.silence_min = n;
-                if n > 0 && now - live.last_voice >= n as f64 * 60.0 {
+                if let Some(err) = live.recorder.exited() {
+                    let notice = tr(
+                        &format!("录音中断（{err}），已自动结束（之前录到的都在）"),
+                        &format!("Recording stopped ({err}) and has been ended — everything recorded before that is kept"),
+                    )
+                    .to_string();
+                    Some((notice, None))
+                } else if growth.stalled_for(now) >= autostop::STALL_S {
+                    let m = growth.stalled_for(now) as u64;
+                    let notice = tr(
+                        &format!("录音已经 {m} 秒没有写进新的声音，已自动结束（之前录到的都在）"),
+                        &format!("No new audio was recorded for {m} seconds, so recording has been ended — everything recorded before that is kept"),
+                    )
+                    .to_string();
+                    Some((notice, None))
+                } else if n > 0 && now - live.last_voice >= n as f64 * 60.0 {
                     let notice = tr(
                         &format!("{n} 分钟没人说话，已自动结束录音"),
                         &format!("No one spoke for {n} minutes — recording stopped automatically"),
@@ -2479,6 +2539,32 @@ mod tests {
         assert_eq!(s.root(), root);
         assert!(!s.opt.config_path.exists());
         assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+        std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn config_temperature_set_clear_and_reject() {
+        let (s, root, _) = test_state("temperature");
+        let put = |t: Option<Value>| {
+            let mut body = json!({"base_url": "https://api.moonshot.cn/v1", "model": "kimi"});
+            if let Some(t) = t { body["temperature"] = t; }
+            put_config(State(s.clone()), Json(serde_json::from_value(body).unwrap()))
+        };
+        assert!(put(Some(json!(1))).await.is_ok());
+        assert_eq!(s.config().llm.temperature, Some(1.0));
+        assert_eq!(config_json(&s)["temperature"], 1.0);
+        // 不传就不改（别的设置页保存时不带这个字段）
+        assert!(put(None).await.is_ok());
+        assert_eq!(s.config().llm.temperature, Some(1.0));
+        for bad in [json!(3), json!("abc"), json!(-0.1)] {
+            assert_eq!(status(put(Some(bad)).await), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(s.config().llm.temperature, Some(1.0));
+        assert!(put(Some(json!(" 0.5 "))).await.is_ok());
+        assert_eq!(s.config().llm.temperature, Some(0.5));
+        assert!(put(Some(json!(""))).await.is_ok());
+        assert_eq!(s.config().llm.temperature, None);
+        assert!(config_json(&s)["temperature"].is_null());
         std::fs::remove_dir_all(root.parent().unwrap()).unwrap();
     }
 

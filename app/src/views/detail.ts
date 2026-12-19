@@ -1,5 +1,5 @@
 import { splitMinutesAnalysis, minutesWithoutTasks } from "../analysis";
-import { mountMeetingTools, mountMeetingAnalysis } from "./workbench";
+import { type Term, mountMeetingTools, mountMeetingAnalysis } from "./workbench";
 /* 会议详情：纪要 / 转写两个视图、回听播放器、说话人改名、编辑纪要、重新生成。 */
 
 import { api, type Job, type MeetingDetail, meetingPath, url } from "../api";
@@ -358,6 +358,71 @@ function correctText(selected: string): void {
   };
 }
 
+function bindGlossary(pane: HTMLElement): void {
+  const groups = $$(".terms", pane).map(root => ({
+    boxes: $$<HTMLInputElement>(".term input", root),
+    all: $<HTMLButtonElement>(".terms-all", root),
+    add: $<HTMLButtonElement>(".terms-add", root),
+  }));
+  if (!groups.length) return;
+
+  const names = (terms: Term[]) => new Set(terms.flatMap(term =>
+    [term.name, ...(term.aliases ?? [])].map(word => word.trim().toLowerCase())
+  ));
+  let known: Set<string> | undefined;
+  let saving = false;
+  const refresh = () => {
+    for (const { boxes, all, add } of groups) {
+      for (const box of boxes) {
+        const saved = known?.has(box.value.toLowerCase()) ?? false;
+        if (saved) box.checked = false;
+        box.disabled = saving || saved;
+        const label = box.closest("label")!;
+        label.classList.toggle("saved", saved);
+        label.title = saved ? t("已在名词库中", "Already in glossary") : "";
+      }
+      const count = boxes.filter(box => box.checked).length;
+      const complete = boxes.every(box => known?.has(box.value.toLowerCase()));
+      all.hidden = complete || count > 0;
+      all.disabled = saving;
+      add.disabled = saving || !count;
+      add.textContent = complete ? t("已全部加入名词库", "All in glossary")
+        : count ? t(`加入所选（${count}）`, `Add selected (${count})`) : t("加入所选", "Add selected");
+    }
+  };
+
+  const save = async (words: string[]) => {
+    if (saving || !words.length) return;
+    saving = true;
+    refresh();
+    try {
+      const { terms, added } = await api<{ terms: Term[]; added: number }>("/api/glossary/words", {
+        method: "POST", json: { words },
+      });
+      known = names(terms);
+      if (!added) return toast(t("这些词都已经在名词库里了", "These are already in your glossary"));
+      toast(t(`已加入名词库 ${added} 个`, `Added ${added} word${added > 1 ? "s" : ""} to the glossary`));
+    } catch (e) {
+      toast(errorMessage(e), true);
+    } finally {
+      saving = false;
+      refresh();
+    }
+  };
+
+  for (const { boxes, all, add } of groups) {
+    for (const box of boxes) box.onchange = refresh;
+    add.onclick = () => save(boxes.filter(box => box.checked).map(box => box.value));
+    all.onclick = () => save(boxes.filter(box => !box.disabled).map(box => box.value));
+  }
+  // 首次读取失败仍可选择，保存时由后端去重。
+  void api<Term[]>("/api/glossary").then(terms => {
+    if (saving || known) return;
+    known = names(terms);
+    refresh();
+  }).catch(() => {});
+}
+
 function drawPane(): void {
   const d = S.detail;
   const pane = $maybe("#pane");
@@ -378,7 +443,7 @@ function drawPane(): void {
   if (detailTab === "minutes") {
     pane.className = "card doc";
     pane.innerHTML = d.minutes
-      ? `<div class="md">${renderMarkdown(S.env?.workbench ? minutesWithoutTasks(splitMinutesAnalysis(d.minutes).minutes) : d.minutes, { skipHead: true, resolve: turnResolver(d.turns, d.duration ? tsToMs(d.duration) : Infinity) })}</div>`
+      ? `<div class="md">${renderMarkdown(S.env?.workbench ? minutesWithoutTasks(splitMinutesAnalysis(d.minutes).minutes) : d.minutes, { skipHead: true, selectTerms: !!S.env?.workbench && !S.env.read_only, resolve: turnResolver(d.turns, d.duration ? tsToMs(d.duration) : Infinity) })}</div>`
       : `<div class="minutes-empty">${t("还没有纪要。", "No minutes yet.")}<br><br><button class="btn primary" id="paneGen">${ICON.spark}${t("生成纪要", "Write minutes")}</button></div>`;
     const gen = $maybe("#paneGen");
     if (gen) gen.onclick = regenerate;
@@ -408,20 +473,7 @@ function drawPane(): void {
       }),
   );
   $$<HTMLButtonElement>(".fb-draw", pane).forEach((b) => (b.onclick = toExcalidraw));
-  // 人名与术语：一键加进名词库，以后识别、写纪要都按这个写法
-  $$<HTMLButtonElement>(".terms-add", pane).forEach(
-    (b) =>
-      (b.onclick = async () => {
-        const words = $$<HTMLElement>(".term", pane).map((x) => x.dataset.term ?? "").filter(Boolean);
-        try {
-          const { added } = await api<{ added: number }>("/api/glossary/words", { method: "POST", json: { words } });
-          if (!added) return toast(t("这些词都已经在名词库里了", "These are already in your glossary"));
-          toast(t(`已加入名词库 ${added} 个`, `Added ${added} word${added > 1 ? "s" : ""} to the glossary`));
-        } catch (e) {
-          toast(errorMessage(e), true);
-        }
-      }),
-  );
+  if (detailTab === "minutes" && pane.querySelector(".terms-actions")) bindGlossary(pane);
   // 鱼骨图：点分支展开它引用的原话
   $$<HTMLElement>(".fb-branch[role=button]", pane).forEach((br) => {
     const toggle = () => {

@@ -12,7 +12,7 @@ type Answer = {
   sentences_reviewed: number;
 };
 type Task = { text: string; owner: string; due: string; done: boolean };
-type Term = {
+export type Term = {
   name: string;
   aliases: string[];
   errors: string[];
